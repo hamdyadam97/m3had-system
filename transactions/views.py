@@ -19,6 +19,19 @@ from .forms import (
     ExcelExpenseImportForm, ExcelExpenseMappingForm,
 )
 from django.core.paginator import Paginator
+
+
+def _can_view_branch_record(user, branch_id):
+    """هل المستخدم يقدر يشوف سجل تابع للفرع ده؟ نفس منطق فلترة قوائم
+    الإيرادات والمصروفات بالظبط (سوبر يوزر/أدمن: الكل، مدير إقليمي: فروعه،
+    غير كده: فرعه بس)."""
+    if user.is_superuser or user.is_admin():
+        return True
+    if user.user_type == 'regional_manager':
+        return user.managed_branches.filter(id=branch_id).exists()
+    return bool(user.branch_id) and user.branch_id == branch_id
+
+
 @login_required
 def income_list(request):
     """قائمة الإيرادات مع التقسيم وفلترة الفروع حسب نوع المستخدم"""
@@ -142,13 +155,13 @@ def student_list(request):
 def income_detail(request, pk):
     """تفاصيل الإيراد مع حماية الخصوصية"""
     income = get_object_or_404(Income, pk=pk)
-    user = request.user
 
-    # حماية: هل للمستخدم الحق في رؤية بيانات هذا الفرع؟
-    can_view = user.is_admin() or \
-               (user.user_type == 'regional_manager' and income.branch in user.managed_branches.all()) or \
-               (user.branch == income.branch)
-    if not can_view:
+    # حماية: نفس قاعدة الصلاحيات اللي بتحدد الإيرادات اللي بتظهر في القائمة،
+    # عشان أي سطر يظهر في القائمة يتفتح تفاصيله (السوبر يوزر كان بياخد 403)
+    # المحصّل نفسه يقدر دايماً يشوف إيراده، حتى لو اتسجل على فرع غير فرعه
+    # (الملف الشخصي بيعرض "آخر التحصيلات" بالمحصّل مش بالفرع)
+    is_own = income.collected_by_id == request.user.id
+    if not is_own and not _can_view_branch_record(request.user, income.branch_id):
         raise PermissionDenied
 
     return render(request, 'transactions/income_detail.html', {'income': income})
@@ -197,9 +210,8 @@ def expense_detail(request, pk):
     """تفاصيل المصروف"""
     expense = get_object_or_404(Expense, pk=pk)
 
-    # التحقق من الصلاحيات
-    if not request.user.is_admin() and request.user.branch != expense.branch:
-        from django.core.exceptions import PermissionDenied
+    # التحقق من الصلاحيات (نفس قاعدة قائمة المصروفات)
+    if not _can_view_branch_record(request.user, expense.branch_id):
         raise PermissionDenied
 
     return render(request, 'transactions/expense_detail.html', {'expense': expense})
