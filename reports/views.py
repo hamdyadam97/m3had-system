@@ -348,49 +348,128 @@ def daily_report(request):
     return render(request, 'reports/daily_report.html', context)
 
 
+MONTH_NAMES_AR = [
+    'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+    'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
+]
+
+
+def _int_param(request, name, default, low, high):
+    """باراميتر رقمي من الرابط؛ أي قيمة غلط أو خارج النطاق ترجع للقيمة الافتراضية
+    بدل ما الصفحة تقع بخطأ 500."""
+    try:
+        value = int(request.GET.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if low <= value <= high else default
+
+
+def _pct(part, whole):
+    return round(float(part) / float(whole) * 100, 1) if whole else None
+
+
 @login_required
 def monthly_report(request):
-    """التقرير الشهري المطور"""
+    """التقرير الشهري: كام دخل كل فرع في الشهر المختار (تسجيل/تحصيل/مصروفات/صافي
+    ونسبة تحقيق الهدف)، وجدول السنة كلها شهر بشهر لكل فرع."""
     today = date.today()
-    year = int(request.GET.get('year', today.year))
-    month = int(request.GET.get('month', today.month))
+    last_month = (today.replace(day=1) - timedelta(days=1))
 
+    year = _int_param(request, 'year', today.year, 2000, 2100)
+    month = _int_param(request, 'month', today.month, 1, 12)
     month_start = date(year, month, 1)
-    if month == 12:
-        month_end = date(year + 1, 1, 1) - timedelta(days=1)
-    else:
-        month_end = date(year, month + 1, 1) - timedelta(days=1)
+    month_end = (date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)) - timedelta(days=1)
 
-    visible_branches = get_visible_branches(request.user)
-    branch_id = request.GET.get('branch')
-
-    if branch_id and branch_id != 'all':
-        active_branches = visible_branches.filter(id=branch_id)
-    else:
-        active_branches = visible_branches
+    visible_branches = get_visible_branches(request.user).order_by('name')
+    selected_branch = None
+    branch_param = request.GET.get('branch')
+    if branch_param and branch_param != 'all':
+        selected_branch = visible_branches.filter(id=_int_param(request, 'branch', 0, 1, 10**9)).first()
+    active_branches = visible_branches.filter(id=selected_branch.id) if selected_branch else visible_branches
 
     incomes = Income.objects.filter(branch__in=active_branches, date__range=[month_start, month_end])
     expenses = Expense.objects.filter(branch__in=active_branches, date__range=[month_start, month_end])
 
-    total_income = incomes.aggregate(total=Sum('amount'))['total'] or 0
-    total_expenses = expenses.aggregate(total=Sum('amount'))['total'] or 0
-    total_target = BranchTarget.objects.filter(
-        branch__in=active_branches,
-        year=year,
-        month=month
-    ).aggregate(total=Sum('amount'))['total'] or 0
-    new_students = 0
-    achievement_percentage = (total_income / total_target * 100) if total_target > 0 else 0
+    # ===== أرقام كل فرع في الشهر المختار =====
+    income_by_branch = {
+        r['branch_id']: r for r in incomes.values('branch_id').annotate(
+            registration=Sum('amount', filter=Q(income_type='registration')),
+            installment=Sum('amount', filter=Q(income_type='installment')),
+            total=Sum('amount'),
+            new_students=Count('party_name', filter=Q(income_type='registration') & ~Q(party_name=''), distinct=True),
+            operations=Count('id'),
+        )
+    }
+    expense_by_branch = {
+        r['branch_id']: r['total'] for r in expenses.values('branch_id').annotate(total=Sum('amount'))
+    }
+    target_by_branch = {
+        t.branch_id: t.amount for t in BranchTarget.objects.filter(branch__in=active_branches, year=year, month=month)
+    }
+
+    zero = Decimal('0')
+    branch_rows = []
+    for branch in active_branches:
+        inc = income_by_branch.get(branch.id, {})
+        total = inc.get('total') or zero
+        exp = expense_by_branch.get(branch.id) or zero
+        target = target_by_branch.get(branch.id) or zero
+        branch_rows.append({
+            'branch': branch,
+            'registration': inc.get('registration') or zero,
+            'installment': inc.get('installment') or zero,
+            'total_income': total,
+            'expenses': exp,
+            'net': total - exp,
+            'target': target,
+            'achievement': _pct(total, target),
+            'new_students': inc.get('new_students') or 0,
+            'operations': inc.get('operations') or 0,
+        })
+    branch_rows.sort(key=lambda r: r['total_income'], reverse=True)
+
+    totals = {
+        key: sum((r[key] for r in branch_rows), zero)
+        for key in ('registration', 'installment', 'total_income', 'expenses', 'net', 'target')
+    }
+    totals['new_students'] = incomes.filter(income_type='registration').exclude(party_name='') \
+        .values('party_name').distinct().count()
+    totals['operations'] = sum(r['operations'] for r in branch_rows)
+    totals['achievement'] = _pct(totals['total_income'], totals['target'])
+
+    # ===== السنة كلها: كام دخل كل فرع في كل شهر =====
+    year_rows_raw = Income.objects.filter(branch__in=active_branches, date__year=year) \
+        .values('branch_id', 'date__month').annotate(total=Sum('amount'))
+    year_map = {(r['branch_id'], r['date__month']): r['total'] for r in year_rows_raw}
+    yearly_rows = []
+    for branch in active_branches:
+        months = [year_map.get((branch.id, m)) or zero for m in range(1, 13)]
+        yearly_rows.append({'branch': branch, 'months': months, 'total': sum(months, zero)})
+    yearly_rows.sort(key=lambda r: r['total'], reverse=True)
+    yearly_month_totals = [sum((r['months'][i] for r in yearly_rows), zero) for i in range(12)]
+
+    # السنين المتاحة في الاختيار: من أول سنة فيها بيانات لحد السنة الحالية
+    first_income = Income.objects.filter(branch__in=visible_branches).order_by('date').values_list('date', flat=True).first()
+    first_year = min(first_income.year if first_income else today.year, year)
+    years = list(range(max(today.year, year), first_year - 1, -1))
 
     context = {
-        'year': year, 'month': month,
+        'year': year,
+        'month': month,
+        'month_name': MONTH_NAMES_AR[month - 1],
+        'month_start': month_start,
+        'month_end': month_end,
+        'months': list(enumerate(MONTH_NAMES_AR, start=1)),
+        'years': years,
         'visible_branches': visible_branches,
-        'total_income': total_income,
-        'total_expenses': total_expenses,
-        'net_amount': total_income - total_expenses,
-        'new_students': new_students,
-        'total_target': total_target,
-        'achievement_percentage': round(achievement_percentage, 2),
+        'selected_branch': selected_branch,
+        'last_month': last_month,
+        'today': today,
+        'branch_rows': branch_rows,
+        'totals': totals,
+        'yearly_rows': yearly_rows,
+        'yearly_month_totals': yearly_month_totals,
+        'yearly_total': sum(yearly_month_totals, zero),
     }
     return render(request, 'reports/monthly_report.html', context)
 
